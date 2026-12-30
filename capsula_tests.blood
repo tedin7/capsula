@@ -1,3 +1,5 @@
+namespace capsula
+
 // Unit and Linux kernel integration tests for `capsula`.
 
 priv fn op_kind(op: Op) -> str {

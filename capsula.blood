@@ -1,3 +1,5 @@
+namespace capsula
+
 // Linux mount-namespace enclosures, irreversible capability drop,
 // non-root UID/GID switching, and clean `execve` for Blood.
 //
@@ -216,7 +218,7 @@ pub fn FakeRecorder.release(move r: FakeRecorder) {
     Shared.release_mutex(move inner)
 }
 
-extern service Raw {
+pub extern service Raw {
     fn open_tree(path: std.ffi.CStr, recursive: u32) -> i32 = "capsula_open_tree"
     fn move_mount(tree_fd: i32, target: std.ffi.CStr) -> i32 = "capsula_move_mount"
     fn mount_setattr(path: std.ffi.CStr, attr_set: u64, recursive: u32) -> i32 = "capsula_mount_setattr"

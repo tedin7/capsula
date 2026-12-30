@@ -18,7 +18,7 @@ Independent project, not part of Blood.
 ## Install
 
 ```sh
-blood pkg add github:tedin7/capsula@v0.1.0 --name capsula --allow-ffi
+blood pkg add github:tedin7/capsula@v0.1.1 --name capsula --allow-ffi
 blood pkg lock
 ```
 
@@ -27,7 +27,7 @@ Or in `package.blood`:
 ```blood
 Dep {
     name: "capsula"
-    source: .Git { url: "https://github.com/tedin7/capsula.git", tag: "v0.1.0" }
+    source: .Git { url: "https://github.com/tedin7/capsula.git", tag: "v0.1.1" }
     allow_ffi: true
 }
 ```
@@ -59,7 +59,7 @@ assert report.privileges_dropped
 ### Real Linux enclosure (two-phase + `exec_clean`)
 
 ```blood
-provide { capsula.Linux } {
+provide { capsula.Raw, capsula.Linux } {
     let nobody = capsula.lookup_user("nobody")?
 
     let enc = capsula.Enclosure.new()
