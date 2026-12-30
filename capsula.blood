@@ -1,0 +1,737 @@
+// Linux mount-namespace enclosures, irreversible capability drop,
+// non-root UID/GID switching, and clean `execve` for Blood.
+//
+// All Linux syscalls are encapsulated inside `c/capsula_shim.c` with zero
+// `std.Unsafe` in Blood code. Inject `Backend.Fake` for deterministic
+// offline unit testing of ordering, validation, and rollback behavior.
+
+pub const NS_MOUNT: u32 = 1
+pub const NS_IPC: u32 = 2
+pub const NS_UTS: u32 = 4
+
+pub const ATTR_RDONLY: u64 = 1
+pub const ATTR_NOSUID: u64 = 2
+pub const ATTR_NODEV: u64 = 4
+pub const ATTR_NOEXEC: u64 = 8
+
+/// Linux `mount_setattr` flags for a tree mount.
+@derive(Copy, Eq, Show)
+pub struct MountAttrs {
+    pub readonly: bool
+    pub nosuid: bool
+    pub nodev: bool
+    pub noexec: bool
+    pub recursive: bool
+}
+
+/// Read-only, `nosuid`, `nodev`, recursive mount attributes.
+pub fn MountAttrs.read_only() -> MountAttrs {
+    MountAttrs { readonly: true, nosuid: true, nodev: true, noexec: false, recursive: true }
+}
+
+/// Read-write, `nosuid`, `nodev`, recursive mount attributes.
+pub fn MountAttrs.read_write() -> MountAttrs {
+    MountAttrs { readonly: false, nosuid: true, nodev: true, noexec: false, recursive: true }
+}
+
+/// Encode `MountAttrs` as Linux `MOUNT_ATTR_*` bits.
+pub fn MountAttrs.to_bits(a: MountAttrs) -> u64 {
+    let bits: u64 = 0
+    if a.readonly { bits = bits | ATTR_RDONLY }
+    if a.nosuid { bits = bits | ATTR_NOSUID }
+    if a.nodev { bits = bits | ATTR_NODEV }
+    if a.noexec { bits = bits | ATTR_NOEXEC }
+    bits
+}
+
+/// Namespace selection passed to `unshare(2)`.
+@derive(Copy, Eq, Show)
+pub struct NsFlags {
+    pub mount: bool
+    pub ipc: bool
+    pub uts: bool
+}
+
+/// No namespaces unshared.
+pub fn NsFlags.none() -> NsFlags {
+    NsFlags { mount: false, ipc: false, uts: false }
+}
+
+/// Standard isolation set: mount, IPC, and UTS namespaces.
+pub fn NsFlags.standard() -> NsFlags {
+    NsFlags { mount: true, ipc: true, uts: true }
+}
+
+/// Encode `NsFlags` as `CAPSULA_NS_*` bits.
+pub fn NsFlags.to_bits(f: NsFlags) -> u32 {
+    let bits: u32 = 0
+    if f.mount { bits = bits | NS_MOUNT }
+    if f.ipc { bits = bits | NS_IPC }
+    if f.uts { bits = bits | NS_UTS }
+    bits
+}
+
+/// Directory tree cloned via `open_tree` before masking and attached via `move_mount` after masking.
+@derive(Eq, Show)
+pub struct TreeMount {
+    pub source: str
+    pub target: str
+    pub attrs: MountAttrs
+}
+
+/// Fresh `tmpfs` mount used to mask an existing directory tree.
+@derive(Eq, Show)
+pub struct TmpfsMask {
+    pub target: str
+    pub mode: u32
+    pub size_bytes: u64
+    pub readonly: bool
+}
+
+/// Bind mount mask (for example `/dev/null` read-only over a sensitive file).
+@derive(Eq, Show)
+pub struct BindMask {
+    pub source: str
+    pub target: str
+    pub readonly: bool
+}
+
+/// Target unprivileged identity after capability bounding drop.
+@derive(Copy, Eq, Show)
+pub struct Identity {
+    pub uid: u32
+    pub gid: u32
+    pub no_new_privs: bool
+}
+
+/// Numeric POSIX user and primary group IDs.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct UserIds {
+    pub uid: u32
+    pub gid: u32
+}
+
+/// Errors produced by validation, lookups, and OS syscalls.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidPath { path: str, reason: str }
+    InvalidConfig { reason: str }
+    UserNotFound { name: str }
+    OsError { code: i32, op: str }
+}
+
+/// Summary of actions applied by an `Enclosure`.
+@derive(Copy, Eq, Show)
+pub struct ApplyReport {
+    pub namespaces_unshared: u32
+    pub tmpfs_masks_applied: u64
+    pub bind_masks_applied: u64
+    pub tree_mounts_applied: u64
+    pub privileges_dropped: bool
+    pub workdir_changed: bool
+}
+
+/// Recorded operation emitted by `Backend.Fake` for offline tests.
+@derive(Eq, Show)
+pub enum Op {
+    OpenTree { path: str, recursive: bool, fd: i32 }
+    Unshare { flags: u32 }
+    MakePrivate
+    MountTmpfs { target: str, mode: u32, size_bytes: u64, readonly: bool }
+    BindMount { source: str, target: str, readonly: bool }
+    MkdirP { path: str, mode: u32 }
+    MoveMount { fd: i32, target: str }
+    MountSetattr { path: str, attr_set: u64, recursive: bool }
+    CloseFd { fd: i32 }
+    DropCapsSwitchIds { uid: u32, gid: u32, no_new_privs: bool }
+    LookupUser { name: str }
+    Chdir { path: str }
+    Execve { prog: str, argv: Vec<str>, envp: Vec<str> }
+}
+
+/// Mutable state backing `Backend.Fake`.
+pub struct FakeState {
+    pub ops: Vec<Op>
+    pub closed_fds: Vec<i32>
+    pub next_fd: i32
+    pub fail_on_op: Option<str>
+    pub fail_code: i32
+    pub users: Map<str, UserIds>
+}
+
+/// Create an empty `FakeState` starting synthetic fds at 10.
+pub fn FakeState.new() -> FakeState {
+    FakeState {
+        ops: []
+        closed_fds: []
+        next_fd: 10
+        fail_on_op: .None
+        fail_code: 1
+        users: Map.new()
+    }
+}
+
+/// Register a fake user entry for `lookup_user`.
+pub fn FakeState.with_user(move s: FakeState, name: str, uid: u32, gid: u32) -> FakeState {
+    s.users.insert(name.clone(), UserIds { uid, gid })
+    s
+}
+
+/// Inject a synthetic failure (`code` is a positive errno) on the named backend operation.
+pub fn FakeState.with_failure(move s: FakeState, op: str, code: i32) -> FakeState {
+    s.fail_on_op = .Some(op.clone())
+    s.fail_code = code
+    s
+}
+
+/// Thread-safe handle wrapping `FakeState` so tests can inspect recorded ops after `provide`.
+pub linear struct FakeRecorder {
+    inner: Shared<std.sync.Mutex<FakeState>>
+}
+
+/// Allocate a new `FakeRecorder` from `state`.
+pub fn FakeRecorder.new(move state: FakeState) -> FakeRecorder {
+    FakeRecorder { inner: Shared.new_mutex(move state) }
+}
+
+/// Borrow the underlying shared mutex handle for `Backend.Fake`.
+pub fn FakeRecorder.handle(r: view FakeRecorder) -> view Shared<std.sync.Mutex<FakeState>> {
+    r.inner
+}
+
+/// Clone the recorded operations accumulated so far.
+pub fn FakeRecorder.ops(r: view FakeRecorder) -> Vec<Op> {
+    Shared.with_mutex(r.inner, |st| st.ops.clone())
+}
+
+/// Clone the list of closed synthetic file descriptors.
+pub fn FakeRecorder.closed_fds(r: view FakeRecorder) -> Vec<i32> {
+    Shared.with_mutex(r.inner, |st| st.closed_fds.clone())
+}
+
+/// Release the recorder's underlying shared mutex.
+pub fn FakeRecorder.release(move r: FakeRecorder) {
+    let FakeRecorder { inner } = r
+    Shared.release_mutex(move inner)
+}
+
+extern service Raw {
+    fn open_tree(path: std.ffi.CStr, recursive: u32) -> i32 = "capsula_open_tree"
+    fn move_mount(tree_fd: i32, target: std.ffi.CStr) -> i32 = "capsula_move_mount"
+    fn mount_setattr(path: std.ffi.CStr, attr_set: u64, recursive: u32) -> i32 = "capsula_mount_setattr"
+    fn unshare_namespaces(flags: u32) -> i32 = "capsula_unshare_namespaces"
+    fn make_root_private() -> i32 = "capsula_make_root_private"
+    fn mount_tmpfs(target: std.ffi.CStr, mode: u32, size_bytes: u64, readonly: u32) -> i32 = "capsula_mount_tmpfs"
+    fn bind_mount(src: std.ffi.CStr, dst: std.ffi.CStr, readonly: u32) -> i32 = "capsula_bind_mount"
+    fn mkdir_p(path: std.ffi.CStr, mode: u32) -> i32 = "capsula_mkdir_p"
+    fn close_fd(fd: i32) -> i32 = "capsula_close_fd"
+    fn drop_caps_switch_ids(uid: u32, gid: u32, set_no_new_privs: i32) -> i32 = "capsula_drop_all_caps_and_switch_ids"
+    fn lookup_user(username: std.ffi.CStr, @ptr mut out_uid: [u32], @ptr mut out_gid: [u32]) -> i32 = "capsula_lookup_user"
+    fn chdir(path: std.ffi.CStr) -> i32 = "capsula_chdir"
+    fn execve(prog: std.ffi.CStr, argv_packed: [u8], envp_packed: [u8]) -> i32 = "capsula_execve"
+}
+
+/// Injectable OS syscall backend enabling deterministic offline unit tests via `Backend.Fake`.
+pub service Backend {
+    fn open_tree(path: str, recursive: bool) -> i32 fails { Error }
+    fn move_mount(tree_fd: i32, target: str) fails { Error }
+    fn mount_setattr(path: str, attr_set: u64, recursive: bool) fails { Error }
+    fn unshare_namespaces(flags: u32) fails { Error }
+    fn make_root_private() fails { Error }
+    fn mount_tmpfs(target: str, mode: u32, size_bytes: u64, readonly: bool) fails { Error }
+    fn bind_mount(src: str, dst: str, readonly: bool) fails { Error }
+    fn mkdir_p(path: str, mode: u32) fails { Error }
+    fn close_fd(fd: i32) fails { Error }
+    fn drop_caps_switch_ids(uid: u32, gid: u32, no_new_privs: bool) fails { Error }
+    fn lookup_user(name: str) -> UserIds fails { Error }
+    fn chdir(path: str) fails { Error }
+    fn execve(prog: str, argv: [str], envp: [str]) fails { Error }
+}
+
+priv fn check_rc(rc: i32, op: str) fails { Error } {
+    if rc < 0 {
+        fail Error.OsError { code: -rc, op: op.clone() }
+    }
+}
+
+priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    try { std.ffi.CStr.from_str(s)? } catch {
+        std.Malformed { .. } => fail Error.InvalidPath { path: s.clone(), reason: "contains NUL byte" }
+    }
+}
+
+priv fn pack_nul_list(items: [str]) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        if item.contains("\0") {
+            fail Error.InvalidConfig { reason: "argument or environment entry contains NUL byte" }
+        }
+        out.push_str(item)
+        out.push_byte(0)
+    }
+    out
+}
+
+priv fn bool_u32(v: bool) -> u32 {
+    if v { 1 } else { 0 }
+}
+
+/// Real Linux backend delegating to `c/capsula_shim.c`.
+pub layer Linux: Backend needs { Raw } {
+    fn open_tree(path: str, recursive: bool) -> i32 fails { Error } {
+        let rc = provide { std.mem.Arena } {
+            Raw.open_tree(to_cstr(path)?, bool_u32(recursive))
+        }
+        if rc < 0 {
+            fail Error.OsError { code: -rc, op: "open_tree" }
+        }
+        rc
+    }
+    fn move_mount(tree_fd: i32, target: str) fails { Error } {
+        let rc = provide { std.mem.Arena } {
+            Raw.move_mount(tree_fd, to_cstr(target)?)
+        }
+        check_rc(rc, "move_mount")?
+    }
+    fn mount_setattr(path: str, attr_set: u64, recursive: bool) fails { Error } {
+        let rc = provide { std.mem.Arena } {
+            Raw.mount_setattr(to_cstr(path)?, attr_set, bool_u32(recursive))
+        }
+        check_rc(rc, "mount_setattr")?
+    }
+    fn unshare_namespaces(flags: u32) fails { Error } {
+        check_rc(Raw.unshare_namespaces(flags), "unshare_namespaces")?
+    }
+    fn make_root_private() fails { Error } {
+        check_rc(Raw.make_root_private(), "make_root_private")?
+    }
+    fn mount_tmpfs(target: str, mode: u32, size_bytes: u64, readonly: bool) fails { Error } {
+        let rc = provide { std.mem.Arena } {
+            Raw.mount_tmpfs(to_cstr(target)?, mode, size_bytes, bool_u32(readonly))
+        }
+        check_rc(rc, "mount_tmpfs")?
+    }
+    fn bind_mount(src: str, dst: str, readonly: bool) fails { Error } {
+        let rc = provide { std.mem.Arena } {
+            Raw.bind_mount(to_cstr(src)?, to_cstr(dst)?, bool_u32(readonly))
+        }
+        check_rc(rc, "bind_mount")?
+    }
+    fn mkdir_p(path: str, mode: u32) fails { Error } {
+        let rc = provide { std.mem.Arena } {
+            Raw.mkdir_p(to_cstr(path)?, mode)
+        }
+        check_rc(rc, "mkdir_p")?
+    }
+    fn close_fd(fd: i32) fails { Error } {
+        check_rc(Raw.close_fd(fd), "close_fd")?
+    }
+    fn drop_caps_switch_ids(uid: u32, gid: u32, no_new_privs: bool) fails { Error } {
+        let nnp: i32 = if no_new_privs { 1 } else { 0 }
+        check_rc(Raw.drop_caps_switch_ids(uid, gid, nnp), "drop_caps_switch_ids")?
+    }
+    fn lookup_user(name: str) -> UserIds fails { Error } {
+        let uid_buf: Vec<u32> = [0]
+        let gid_buf: Vec<u32> = [0]
+        let rc = provide { std.mem.Arena } {
+            Raw.lookup_user(to_cstr(name)?, mut uid_buf.items.slice_mut(0, 1), mut gid_buf.items.slice_mut(0, 1))
+        }
+        if rc == -2 {
+            fail Error.UserNotFound { name: name.clone() }
+        }
+        check_rc(rc, "lookup_user")?
+        UserIds { uid: uid_buf[0], gid: gid_buf[0] }
+    }
+    fn chdir(path: str) fails { Error } {
+        let rc = provide { std.mem.Arena } {
+            Raw.chdir(to_cstr(path)?)
+        }
+        check_rc(rc, "chdir")?
+    }
+    fn execve(prog: str, argv: [str], envp: [str]) fails { Error } {
+        let argv_buf = pack_nul_list(argv)?
+        let envp_buf = pack_nul_list(envp)?
+        let rc = provide { std.mem.Arena } {
+            Raw.execve(to_cstr(prog)?, argv_buf.view_of(), envp_buf.view_of())
+        }
+        check_rc(rc, "execve")?
+    }
+}
+
+priv fn fake_check_fail(st: FakeState, op: str) -> Option<Error> {
+    if st.fail_on_op is .Some(target) {
+        if target == op {
+            return .Some(Error.OsError { code: st.fail_code, op: op.clone() })
+        }
+    }
+    .None
+}
+
+priv fn fake_unwrap_unit(move err: Option<Error>) fails { Error } {
+    if err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn slice_to_vec(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+/// Recording backend for offline unit tests; makes zero OS syscalls.
+pub layer Fake(state: view Shared<std.sync.Mutex<FakeState>>): Backend {
+    fn open_tree(path: str, recursive: bool) -> i32 fails { Error } {
+        let res: Result<i32, Error> = Shared.with_mutex(state, |mut st| {
+            let fd = st.next_fd
+            st.next_fd += 1
+            st.ops.push(Op.OpenTree { path: path.clone(), recursive, fd })
+            if fake_check_fail(st, "open_tree") is .Some(e) {
+                .Err(e)
+            } else {
+                .Ok(fd)
+            }
+        })
+        res?
+    }
+    fn move_mount(tree_fd: i32, target: str) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.MoveMount { fd: tree_fd, target: target.clone() })
+            fake_check_fail(st, "move_mount")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn mount_setattr(path: str, attr_set: u64, recursive: bool) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.MountSetattr { path: path.clone(), attr_set, recursive })
+            fake_check_fail(st, "mount_setattr")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn unshare_namespaces(flags: u32) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.Unshare { flags })
+            fake_check_fail(st, "unshare_namespaces")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn make_root_private() fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.MakePrivate)
+            fake_check_fail(st, "make_root_private")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn mount_tmpfs(target: str, mode: u32, size_bytes: u64, readonly: bool) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.MountTmpfs { target: target.clone(), mode, size_bytes, readonly })
+            fake_check_fail(st, "mount_tmpfs")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn bind_mount(src: str, dst: str, readonly: bool) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.BindMount { source: src.clone(), target: dst.clone(), readonly })
+            fake_check_fail(st, "bind_mount")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn mkdir_p(path: str, mode: u32) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.MkdirP { path: path.clone(), mode })
+            fake_check_fail(st, "mkdir_p")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn close_fd(fd: i32) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.CloseFd { fd })
+            st.closed_fds.push(fd)
+            fake_check_fail(st, "close_fd")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn drop_caps_switch_ids(uid: u32, gid: u32, no_new_privs: bool) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.DropCapsSwitchIds { uid, gid, no_new_privs })
+            fake_check_fail(st, "drop_caps_switch_ids")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn lookup_user(name: str) -> UserIds fails { Error } {
+        let res: Result<UserIds, Error> = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.LookupUser { name: name.clone() })
+            if fake_check_fail(st, "lookup_user") is .Some(e) {
+                .Err(e)
+            } else if st.users.lookup(name) is .Some(ids) {
+                .Ok(ids)
+            } else {
+                .Err(Error.UserNotFound { name: name.clone() })
+            }
+        })
+        res?
+    }
+    fn chdir(path: str) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.Chdir { path: path.clone() })
+            fake_check_fail(st, "chdir")
+        })
+        fake_unwrap_unit(err)?
+    }
+    fn execve(prog: str, argv: [str], envp: [str]) fails { Error } {
+        let err = Shared.with_mutex(state, |mut st| {
+            st.ops.push(Op.Execve {
+                prog: prog.clone()
+                argv: slice_to_vec(argv)
+                envp: slice_to_vec(envp)
+            })
+            fake_check_fail(st, "execve")
+        })
+        fake_unwrap_unit(err)?
+    }
+}
+
+priv fn validate_abs_path(path: str) fails { Error } {
+    if path.is_empty() {
+        fail Error.InvalidPath { path: path.clone(), reason: "empty path" }
+    }
+    if path.contains("\0") {
+        fail Error.InvalidPath { path: path.clone(), reason: "contains NUL byte" }
+    }
+    if !path.starts_with("/") {
+        fail Error.InvalidPath { path: path.clone(), reason: "must be absolute" }
+    }
+}
+
+/// Composable builder for Linux mount-namespace and privilege-drop enclosures.
+pub struct Enclosure {
+    priv ns: NsFlags
+    priv tmpfs_masks: Vec<TmpfsMask>
+    priv bind_masks: Vec<BindMask>
+    priv tree_mounts: Vec<TreeMount>
+    priv id: Option<Identity>
+    priv nnp: bool
+    priv wd: Option<str>
+}
+
+/// Create an empty enclosure with standard mount, IPC, and UTS namespaces and `NO_NEW_PRIVS` enabled.
+pub fn Enclosure.new() -> Enclosure {
+    Enclosure {
+        ns: NsFlags.standard()
+        tmpfs_masks: []
+        bind_masks: []
+        tree_mounts: []
+        id: .None
+        nnp: true
+        wd: .None
+    }
+}
+
+/// Configure which namespaces to unshare.
+pub fn Enclosure.namespaces(move e: Enclosure, flags: NsFlags) -> Enclosure {
+    e.ns = flags
+    e
+}
+
+/// Mask `target` with a fresh `tmpfs` mount (`size_bytes == 0` leaves size unconstrained).
+pub fn Enclosure.mask_tmpfs(move e: Enclosure, target: str, mode: u32, size_bytes: u64, readonly: bool) -> Enclosure {
+    e.tmpfs_masks.push(TmpfsMask { target: target.clone(), mode, size_bytes, readonly })
+    e
+}
+
+/// Mask an existing file by bind-mounting `/dev/null` read-only onto `target`.
+pub fn Enclosure.mask_file(move e: Enclosure, target: str) -> Enclosure {
+    e.bind_masks.push(BindMask { source: "/dev/null", target: target.clone(), readonly: true })
+    e
+}
+
+/// Expose a directory tree read-only at `target`, pre-opened with `open_tree` before masking.
+pub fn Enclosure.expose_ro(move e: Enclosure, source: str, target: str) -> Enclosure {
+    e.tree_mounts.push(TreeMount { source: source.clone(), target: target.clone(), attrs: MountAttrs.read_only() })
+    e
+}
+
+/// Expose a directory tree read-write at `target`, pre-opened with `open_tree` before masking.
+pub fn Enclosure.expose_rw(move e: Enclosure, source: str, target: str) -> Enclosure {
+    e.tree_mounts.push(TreeMount { source: source.clone(), target: target.clone(), attrs: MountAttrs.read_write() })
+    e
+}
+
+/// Expose a directory tree with explicit `MountAttrs`.
+pub fn Enclosure.expose(move e: Enclosure, source: str, target: str, attrs: MountAttrs) -> Enclosure {
+    e.tree_mounts.push(TreeMount { source: source.clone(), target: target.clone(), attrs })
+    e
+}
+
+/// Set the target UID and GID for irreversible privilege drop.
+pub fn Enclosure.identity(move e: Enclosure, uid: u32, gid: u32) -> Enclosure {
+    e.id = .Some(Identity { uid, gid, no_new_privs: e.nnp })
+    e
+}
+
+/// Control whether `PR_SET_NO_NEW_PRIVS` is enabled during privilege drop (default: `true`).
+pub fn Enclosure.no_new_privs(move e: Enclosure, enabled: bool) -> Enclosure {
+    e.nnp = enabled
+    if e.id is .Some(id) {
+        e.id = .Some(Identity { uid: id.uid, gid: id.gid, no_new_privs: enabled })
+    }
+    e
+}
+
+/// Set the working directory entered after mounts and privilege drop in `apply()`.
+pub fn Enclosure.workdir(move e: Enclosure, path: str) -> Enclosure {
+    e.wd = .Some(path.clone())
+    e
+}
+
+/// Validate all paths and configuration values without invoking the backend.
+pub fn Enclosure.validate(e: Enclosure) fails { Error } {
+    for mask in e.tmpfs_masks {
+        validate_abs_path(mask.target)?
+        if mask.mode > 0o7777 {
+            fail Error.InvalidConfig { reason: "tmpfs mode exceeds 0o7777" }
+        }
+    }
+    for bmask in e.bind_masks {
+        validate_abs_path(bmask.source)?
+        validate_abs_path(bmask.target)?
+    }
+    for tm in e.tree_mounts {
+        validate_abs_path(tm.source)?
+        validate_abs_path(tm.target)?
+    }
+    if e.wd is .Some(path) {
+        validate_abs_path(path)?
+    }
+}
+
+priv fn try_close_fd(fd: i32) -> bool needs { Backend } {
+    try {
+        Backend.close_fd(fd)?
+        true
+    } catch {
+        Error.InvalidPath { .. }
+        | Error.InvalidConfig { .. }
+        | Error.UserNotFound { .. }
+        | Error.OsError { .. } => false
+    }
+}
+
+priv fn close_remaining_quiet(fds: [i32]) needs { Backend } {
+    for fd in fds {
+        if fd >= 0 {
+            let _ = try_close_fd(fd)
+        }
+    }
+}
+
+/// Phase 1: pre-open exposed trees, unshare namespaces, apply masks, and re-attach trees.
+/// Closes all unconsumed tree descriptors on any failure.
+pub fn Enclosure.apply_mounts(e: Enclosure) -> ApplyReport needs { Backend } fails { Error } {
+    e.validate()?
+
+    let fds: Vec<i32> = []
+    let result = try {
+        for tm in e.tree_mounts {
+            let fd = Backend.open_tree(tm.source, tm.attrs.recursive)?
+            fds.push(fd)
+        }
+
+        let ns_bits = e.ns.to_bits()
+        if ns_bits != 0 {
+            Backend.unshare_namespaces(ns_bits)?
+        }
+        if e.ns.mount {
+            Backend.make_root_private()?
+        }
+
+        for mask in e.tmpfs_masks {
+            Backend.mount_tmpfs(mask.target, mask.mode, mask.size_bytes, mask.readonly)?
+        }
+
+        for bmask in e.bind_masks {
+            Backend.bind_mount(bmask.source, bmask.target, bmask.readonly)?
+        }
+
+        for i in 0..e.tree_mounts.len() {
+            let tm = e.tree_mounts[i]
+            let fd = fds[i]
+            Backend.mkdir_p(tm.target, 0o755)?
+            Backend.move_mount(fd, tm.target)?
+            fds[i] = -1
+            let _ = try_close_fd(fd)
+            let attr_bits = tm.attrs.to_bits()
+            if attr_bits != 0 {
+                Backend.mount_setattr(tm.target, attr_bits, tm.attrs.recursive)?
+            }
+        }
+
+        ApplyReport {
+            namespaces_unshared: ns_bits
+            tmpfs_masks_applied: e.tmpfs_masks.len()
+            bind_masks_applied: e.bind_masks.len()
+            tree_mounts_applied: e.tree_mounts.len()
+            privileges_dropped: false
+            workdir_changed: false
+        }
+    } catch {
+        err => {
+            close_remaining_quiet(fds.view_of())
+            fail err
+        }
+    }
+    result
+}
+
+/// Phase 2: irreversibly drop bounding caps, switch UID/GID, zero capset, and set `NO_NEW_PRIVS`.
+/// Returns `true` if an identity was configured and applied.
+pub fn Enclosure.drop_privileges(e: Enclosure) -> bool needs { Backend } fails { Error } {
+    if e.id is .Some(id) {
+        Backend.drop_caps_switch_ids(id.uid, id.gid, id.no_new_privs)?
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply mounts, drop privileges (if configured), and enter `workdir` (if configured).
+pub fn Enclosure.apply(e: Enclosure) -> ApplyReport needs { Backend } fails { Error } {
+    let report = e.apply_mounts()?
+    let dropped = e.drop_privileges()?
+    let changed = false
+    if e.wd is .Some(path) {
+        Backend.chdir(path)?
+        changed = true
+    }
+    ApplyReport {
+        namespaces_unshared: report.namespaces_unshared
+        tmpfs_masks_applied: report.tmpfs_masks_applied
+        bind_masks_applied: report.bind_masks_applied
+        tree_mounts_applied: report.tree_mounts_applied
+        privileges_dropped: dropped
+        workdir_changed: changed
+    }
+}
+
+/// Look up a POSIX user by name via `getpwnam_r`.
+pub fn lookup_user(name: str) -> UserIds needs { Backend } fails { Error } {
+    if name.is_empty() || name.contains("\0") {
+        fail Error.InvalidConfig { reason: "invalid username" }
+    }
+    Backend.lookup_user(name)?
+}
+
+/// Change current working directory to an absolute path.
+pub fn chdir(path: str) needs { Backend } fails { Error } {
+    validate_abs_path(path)?
+    Backend.chdir(path)?
+}
+
+/// Replace the current process image via `execve` with an explicit `argv` and `envp`.
+pub fn exec_clean(prog: str, argv: [str], envp: [str]) needs { Backend } fails { Error } {
+    validate_abs_path(prog)?
+    Backend.execve(prog, argv, envp)?
+}

@@ -1,0 +1,344 @@
+// Unit and Linux kernel integration tests for `capsula`.
+
+priv fn op_kind(op: Op) -> str {
+    match op {
+        Op.OpenTree { .. } => "open_tree"
+        Op.Unshare { .. } => "unshare"
+        Op.MakePrivate => "make_private"
+        Op.MountTmpfs { .. } => "mount_tmpfs"
+        Op.BindMount { .. } => "bind_mount"
+        Op.MkdirP { .. } => "mkdir_p"
+        Op.MoveMount { .. } => "move_mount"
+        Op.MountSetattr { .. } => "mount_setattr"
+        Op.CloseFd { .. } => "close_fd"
+        Op.DropCapsSwitchIds { .. } => "drop_caps"
+        Op.LookupUser { .. } => "lookup_user"
+        Op.Chdir { .. } => "chdir"
+        Op.Execve { .. } => "execve"
+    }
+}
+
+priv fn op_kinds(ops: [Op]) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in ops {
+        out.push(op_kind(op))
+    }
+    out
+}
+
+priv fn expect_err(move res: Result<ApplyReport, Error>) -> Error needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => {
+            std.test.fail_msg("expected error, got Ok")
+            Error.InvalidConfig { reason: "unreachable" }
+        }
+        .Err(e) => e
+    }
+}
+
+test "mount attrs and namespace flag bits" {
+    assert MountAttrs.read_only().to_bits() == (ATTR_RDONLY | ATTR_NOSUID | ATTR_NODEV)
+    assert MountAttrs.read_write().to_bits() == (ATTR_NOSUID | ATTR_NODEV)
+    assert MountAttrs {
+        readonly: false
+        nosuid: false
+        nodev: false
+        noexec: true
+        recursive: false
+    }.to_bits() == ATTR_NOEXEC
+    assert NsFlags.none().to_bits() == 0
+    assert NsFlags.standard().to_bits() == (NS_MOUNT | NS_IPC | NS_UTS)
+}
+
+test "apply enforces open_tree before masking and mkdir_p before move_mount" {
+    let rec = FakeRecorder.new(FakeState.new())
+    defer rec.release()
+
+    let enc = Enclosure.new()
+        .namespaces(NsFlags.standard())
+        .mask_tmpfs("/srv/sandbox", 0o700, 1048576, false)
+        .mask_file("/etc/shadow")
+        .expose_ro("/srv/sandbox/app", "/srv/sandbox/app")
+        .expose_rw("/srv/sandbox/work", "/srv/sandbox/work")
+        .identity(65534, 65534)
+        .workdir("/srv/sandbox/work")
+
+    let report = provide { Fake(rec.handle()) } {
+        enc.apply()?
+    }
+
+    assert report.namespaces_unshared == (NS_MOUNT | NS_IPC | NS_UTS)
+    assert report.tmpfs_masks_applied == 1
+    assert report.bind_masks_applied == 1
+    assert report.tree_mounts_applied == 2
+    assert report.privileges_dropped
+    assert report.workdir_changed
+
+    let ops = rec.ops()
+    let kinds = op_kinds(ops.view_of())
+    let expected: Vec<str> = [
+        "open_tree",
+        "open_tree",
+        "unshare",
+        "make_private",
+        "mount_tmpfs",
+        "bind_mount",
+        "mkdir_p",
+        "move_mount",
+        "close_fd",
+        "mount_setattr",
+        "mkdir_p",
+        "move_mount",
+        "close_fd",
+        "mount_setattr",
+        "drop_caps",
+        "chdir",
+    ]
+    assert kinds == expected
+
+    // Verify exact arguments on key ops.
+    assert ops[0] == Op.OpenTree { path: "/srv/sandbox/app", recursive: true, fd: 10 }
+    assert ops[1] == Op.OpenTree { path: "/srv/sandbox/work", recursive: true, fd: 11 }
+    assert ops[2] == Op.Unshare { flags: NS_MOUNT | NS_IPC | NS_UTS }
+    assert ops[4] == Op.MountTmpfs { target: "/srv/sandbox", mode: 0o700, size_bytes: 1048576, readonly: false }
+    assert ops[5] == Op.BindMount { source: "/dev/null", target: "/etc/shadow", readonly: true }
+    assert ops[6] == Op.MkdirP { path: "/srv/sandbox/app", mode: 0o755 }
+    assert ops[7] == Op.MoveMount { fd: 10, target: "/srv/sandbox/app" }
+    assert ops[9] == Op.MountSetattr {
+        path: "/srv/sandbox/app"
+        attr_set: ATTR_RDONLY | ATTR_NOSUID | ATTR_NODEV
+        recursive: true
+    }
+    assert ops[13] == Op.MountSetattr {
+        path: "/srv/sandbox/work"
+        attr_set: ATTR_NOSUID | ATTR_NODEV
+        recursive: true
+    }
+    assert ops[14] == Op.DropCapsSwitchIds { uid: 65534, gid: 65534, no_new_privs: true }
+    assert ops[15] == Op.Chdir { path: "/srv/sandbox/work" }
+    assert rec.closed_fds() == [10, 11]
+}
+
+test "two-phase apply_mounts, drop_privileges, and exec_clean" {
+    let rec = FakeRecorder.new(FakeState.new())
+    defer rec.release()
+
+    let enc = Enclosure.new()
+        .namespaces(NsFlags.none())
+        .expose_ro("/opt/tool", "/opt/tool")
+        .no_new_privs(false)
+        .identity(1000, 1001)
+
+    let argv: Vec<str> = ["/opt/tool/bin", "--safe"]
+    let envp: Vec<str> = ["PATH=/usr/bin:/bin"]
+
+    provide { Fake(rec.handle()) } {
+        let r = enc.apply_mounts()?
+        assert r.namespaces_unshared == 0
+        assert !r.privileges_dropped
+        assert !r.workdir_changed
+
+        assert enc.drop_privileges()?
+        exec_clean("/opt/tool/bin", argv.view_of(), envp.view_of())?
+    }
+
+    let ops = rec.ops()
+    assert ops.len() == 7
+    assert ops[0] == Op.OpenTree { path: "/opt/tool", recursive: true, fd: 10 }
+    assert ops[5] == Op.DropCapsSwitchIds { uid: 1000, gid: 1001, no_new_privs: false }
+    assert ops[6] == Op.Execve {
+        prog: "/opt/tool/bin"
+        argv: ["/opt/tool/bin", "--safe"]
+        envp: ["PATH=/usr/bin:/bin"]
+    }
+}
+
+test "drop_privileges returns false when identity is unset and respects nnp order" {
+    let rec = FakeRecorder.new(FakeState.new())
+    defer rec.release()
+
+    let empty = Enclosure.new()
+    let updated = Enclosure.new().identity(100, 200).no_new_privs(false)
+
+    provide { Fake(rec.handle()) } {
+        assert !empty.drop_privileges()?
+        assert updated.drop_privileges()?
+    }
+
+    assert rec.ops() == [Op.DropCapsSwitchIds { uid: 100, gid: 200, no_new_privs: false }]
+}
+
+test "validation rejects bad paths and mode before any backend op" {
+    let rec = FakeRecorder.new(FakeState.new())
+    defer rec.release()
+
+    let bad_rel = Enclosure.new().mask_tmpfs("relative/dir", 0o755, 0, false)
+    let bad_empty = Enclosure.new().expose_ro("", "/mnt/a")
+    let bad_nul = Enclosure.new().workdir("/tmp/a\0b")
+    let bad_mode = Enclosure.new().mask_tmpfs("/tmp/x", 0o10000, 0, false)
+
+    provide { Fake(rec.handle()) } {
+        let e1 = expect_err(try bad_rel.apply_mounts())
+        assert e1 == Error.InvalidPath { path: "relative/dir", reason: "must be absolute" }
+
+        let e2 = expect_err(try bad_empty.apply_mounts())
+        assert e2 == Error.InvalidPath { path: "", reason: "empty path" }
+
+        let e3 = expect_err(try bad_nul.apply_mounts())
+        assert e3 == Error.InvalidPath { path: "/tmp/a\0b", reason: "contains NUL byte" }
+
+        let e4 = expect_err(try bad_mode.apply_mounts())
+        assert e4 == Error.InvalidConfig { reason: "tmpfs mode exceeds 0o7777" }
+
+        let e5 = try {
+            exec_clean("sh", [], [])?
+            Error.InvalidConfig { reason: "unreachable" }
+        } catch {
+            e => e
+        }
+        assert e5 == Error.InvalidPath { path: "sh", reason: "must be absolute" }
+
+        let e6 = try {
+            lookup_user("")?
+            Error.InvalidConfig { reason: "unreachable" }
+        } catch {
+            e => e
+        }
+        assert e6 == Error.InvalidConfig { reason: "invalid username" }
+    }
+
+    assert rec.ops().is_empty()
+}
+
+test "closes all open tree fds when mask_tmpfs fails" {
+    let st = FakeState.new().with_failure("mount_tmpfs", 1)
+    let rec = FakeRecorder.new(move st)
+    defer rec.release()
+
+    let enc = Enclosure.new()
+        .mask_tmpfs("/srv/sandbox", 0o700, 0, false)
+        .expose_ro("/srv/sandbox/a", "/srv/sandbox/a")
+        .expose_ro("/srv/sandbox/b", "/srv/sandbox/b")
+
+    let err = provide { Fake(rec.handle()) } {
+        expect_err(try enc.apply_mounts())
+    }
+    assert err == Error.OsError { code: 1, op: "mount_tmpfs" }
+    assert rec.closed_fds() == [10, 11]
+}
+
+test "closes remaining tree fds without double-close when mount_setattr fails" {
+    let st = FakeState.new().with_failure("mount_setattr", 22)
+    let rec = FakeRecorder.new(move st)
+    defer rec.release()
+
+    let enc = Enclosure.new()
+        .expose_ro("/opt/a", "/opt/a")
+        .expose_ro("/opt/b", "/opt/b")
+
+    let err = provide { Fake(rec.handle()) } {
+        expect_err(try enc.apply_mounts())
+    }
+    assert err == Error.OsError { code: 22, op: "mount_setattr" }
+    // fd 10 closed immediately after move_mount; fd 11 closed by error cleanup.
+    assert rec.closed_fds() == [10, 11]
+}
+
+test "lookup_user on fake backend" {
+    let st = FakeState.new().with_user("nobody", 65534, 65534)
+    let rec = FakeRecorder.new(move st)
+    defer rec.release()
+
+    provide { Fake(rec.handle()) } {
+        let ids = lookup_user("nobody")?
+        assert ids == UserIds { uid: 65534, gid: 65534 }
+
+        let missing = try {
+            let _ = lookup_user("ghost")?
+            Error.InvalidConfig { reason: "unreachable" }
+        } catch {
+            e => e
+        }
+        assert missing == Error.UserNotFound { name: "ghost" }
+    }
+}
+
+@target(os: "linux")
+test "linux backend lookup_user and execve error path" {
+    provide { Linux } {
+        let ids = lookup_user("nobody")?
+        assert ids.uid > 0
+        assert ids.gid > 0
+
+        let missing = try {
+            let _ = lookup_user("capsula_nonexistent_user_99999")?
+            Error.InvalidConfig { reason: "unreachable" }
+        } catch {
+            e => e
+        }
+        assert missing == Error.UserNotFound { name: "capsula_nonexistent_user_99999" }
+
+        let err = try {
+            exec_clean("/nonexistent/capsula-missing-bin", [], [])?
+            Error.InvalidConfig { reason: "unreachable" }
+        } catch {
+            e => e
+        }
+        assert err == Error.OsError { code: 2, op: "execve" }
+    }
+}
+
+@target(os: "linux")
+test "linux kernel integration: tmpfs mask, open_tree re-expose, EROFS, cap drop, execve" {
+    let is_root = match std.os.current_euid() {
+        .Some(0) => true
+        _ => false
+    }
+    if !is_root {
+        return ()
+    }
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("capsula-it-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let probe_bin = td.join("probe")?
+        std.sys.Fs.make_dir_all(td.join("sandbox/app")?)?
+        std.sys.Fs.make_dir_all(td.join("sandbox/work")?)?
+        std.sys.write_text(td.join("sandbox/secret.txt")?, "hidden")?
+        std.sys.write_text(td.join("sandbox/app/hello.txt")?, "world")?
+
+        let cc_cmd = std.sys.Command {
+            program: "clang"
+            args: [
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "tests/linux_probe.c",
+                "c/capsula_shim.c",
+                "-o",
+                probe_bin.clone(),
+            ]
+            cwd: ""
+            stdout: std.sys.Stream.Capture
+            stderr: std.sys.Stream.Capture
+            timeout_ns: 0
+        }
+        let cc_out = std.sys.run_bytes(cc_cmd, 65536)?
+        assert cc_out.status == std.sys.Exit.Code { code: 0 }
+
+        let run_cmd = std.sys.Command {
+            program: probe_bin
+            args: [td.join("sandbox")?]
+            cwd: ""
+            stdout: std.sys.Stream.Capture
+            stderr: std.sys.Stream.Capture
+            timeout_ns: 0
+        }
+        let run_out = std.sys.run_bytes(run_cmd, 65536)?
+        assert run_out.status == std.sys.Exit.Code { code: 0 }
+        let stdout = std.text.from_utf8_slice(run_out.stdout.view_of())?
+        assert stdout == "isolated_ok:/bin:/usr/bin"
+    }
+}
