@@ -15,6 +15,15 @@
 
 Linux mount-namespace enclosures (open_tree/move_mount/mount_setattr/tmpfs), irreversible capability drop, non-root UID/GID switching, and clean execve for Blood.
 
+<p align="center">
+  <a href="https://tedin7.github.io/capsula/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="capsula live demo preview">
+    </picture>
+  </a>
+</p>
+
 ## Install
 
 ```sh
