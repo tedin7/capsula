@@ -1,12 +1,51 @@
-# capsula
+<p align="center">
+  <a href="https://tedin7.github.io/capsula/">
+    <img src="site/headline.png" alt="capsula — Linux mount-namespace enclosures (open_tree/move_mount/mount_setattr/tmpfs), irreversible capability drop, non-root UID/GID switching, and clean execve for Blood." width="838">
+  </a>
+</p>
 
-[![BloodPkg](https://bloodpkg.org/badge/tedin7/capsula.svg)](https://bloodpkg.org/pkg/tedin7/capsula/)
+<p align="center">
+  <a href="https://tedin7.github.io/capsula/"><strong>Live Site &amp; Interactive Demo</strong></a> &middot;
+  <a href="https://github.com/tedin7/capsula/actions/workflows/ci.yml">CI</a> &middot;
+  <a href="docs/ROADMAP.md">Roadmap</a> &middot;
+  <a href="CONTRIBUTING.md">Contributing</a> &middot;
+  <a href="SECURITY.md">Security</a> &middot;
+  <a href="llms.txt">llms.txt</a>
+</p>
 
-[![CI](https://github.com/tedin7/capsula/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/capsula/actions/workflows/ci.yml) &nbsp; [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+Linux mount-namespace enclosures (open_tree/move_mount/mount_setattr/tmpfs), irreversible capability drop, non-root UID/GID switching, and clean execve for Blood.
 
-Linux mount-namespace enclosures (New Mount API `open_tree`/`move_mount`/`mount_setattr`/`tmpfs`), irreversible capability drop, non-root UID/GID switching, and clean `execve` for Blood.
+## Install
 
-Independent project, not part of Blood.
+```sh
+blood pkg add github:tedin7/capsula@v0.1.1 --name capsula --allow-ffi
+```
+
+## You Need | You Write
+
+| You need | You write |
+| --- | --- |
+| Record syscall order offline (no root) | `provide { capsula.Fake(rec.handle()) } { enc.apply()? }` |
+| Two-phase mount + drop (for Landlock) | `enc.apply_mounts()?; /* sigillo */ enc.drop_privileges()?;` |
+| Expose read-only bind tree safely | `.expose_ro("/srv/app", "/srv/app")` |
+| Clean execve with explicit argv/envp | `capsula.exec_clean(path, argv.view_of(), envp.view_of())?` |
+| Resolve passwd UID/GID | `let nobody = capsula.lookup_user("nobody")?` |
+
+## Agent Skill
+
+```sh
+npx skills add tedin7/capsula
+```
+
+## Help Build It
+
+Pick a scoped task from [open issues](https://github.com/tedin7/capsula/issues) or paste into your coding agent:
+
+```text
+Clone https://github.com/tedin7/capsula, read AGENTS.md and JOIN.md, pick an open issue, and run blood check --all-errors and BLOOD_NO_VERDICT_CACHE=1 blood test before opening a PR.
+```
+
+---
 
 ## Capabilities and Safety Guarantees
 
