@@ -2,6 +2,8 @@
 
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/capsula.svg)](https://bloodpkg.org/pkg/tedin7/capsula/)
 
+[![CI](https://github.com/tedin7/capsula/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/capsula/actions/workflows/ci.yml) &nbsp; [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+
 Linux mount-namespace enclosures (New Mount API `open_tree`/`move_mount`/`mount_setattr`/`tmpfs`), irreversible capability drop, non-root UID/GID switching, and clean `execve` for Blood.
 
 Independent project, not part of Blood.

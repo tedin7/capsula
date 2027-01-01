@@ -1,0 +1,37 @@
+# capsula
+
+> Linux mount-namespace enclosures (open_tree/move_mount/mount_setattr/tmpfs), irreversible capability drop, UID/GID switch, and clean execve for Blood.
+
+## Install
+
+- `blood pkg add github:tedin7/capsula@v0.1.1 --name capsula --allow-ffi`
+- Repository: https://github.com/tedin7/capsula
+- Package name: `capsula`
+- Capabilities: Isolated C11 shim under ffi.linux; zero std.Unsafe in Blood code; injectable capsula.Fake backend for unprivileged tests
+- Toolchain verified: Blood 0.0.28
+
+## What It Does
+
+- Propagation-safe `open_tree` cloning with immediate recursive `MS_PRIVATE` via `mount_setattr`.
+- Fail-closed path/mode validation and FD cleanup on mount failure without double-close.
+- Irreversible privilege drop ordering (`PR_CAPBSET_DROP`, `setgroups(0, NULL)`, `setresgid`/`setresuid`, `capset`, `PR_SET_NO_NEW_PRIVS`).
+- Composable with `sigillo` (Landlock) between `drop_privileges()` and `exec_clean()`.
+
+## Key API
+
+- `capsula.Enclosure` — `namespaces`, `mask_tmpfs`, `mask_file`, `expose_ro`, `expose_rw`, `identity`, `workdir`, `apply_mounts`, `drop_privileges`, `apply`.
+- `capsula.lookup_user` / `exec_clean` — user resolution and clean `execve` with explicit `argv`/`envp`.
+- `capsula.Fake` / `FakeRecorder` — syscall-sequence recorder for offline tests.
+
+## Verification
+
+- `blood check --all-errors`, `blood lint`, `BLOOD_NO_VERDICT_CACHE=1 blood test`
+
+## Docs & Onboarding
+
+- [README](README.md): Overview, examples, and limits
+- [JOIN.md](JOIN.md): One-line coding-agent prompt and contributor quickstart
+- [docs/ROADMAP.md](docs/ROADMAP.md): Current capabilities and planned expansion
+- [CONTRIBUTING.md](CONTRIBUTING.md): Project layout, local checks, and PR checklist
+- [Issues](https://github.com/tedin7/capsula/issues): Scoped `good first issue` and `help wanted` tasks
+- [Discussions](https://github.com/tedin7/capsula/discussions): Design ideas and questions

@@ -1,0 +1,36 @@
+# Join `capsula` (Humans & Coding Agents)
+
+Welcome! `capsula` is an open-source Blood library (`tedin7/capsula`, MIT licensed).
+
+## One-Line Prompt for a Coding Agent
+
+Paste this into Claude Code, Antigravity, Codex, OpenCode, or any coding agent:
+
+```text
+Clone https://github.com/tedin7/capsula, read JOIN.md, docs/ROADMAP.md, llms.txt, and CONTRIBUTING.md, pick one open `good first issue` or `help wanted` issue, implement a minimal well-tested fix keeping capabilities unchanged, run the exact Blood 0.0.28 checks from JOIN.md, and open a PR explaining what you verified.
+```
+
+## Verify Locally (Blood `0.0.28`)
+
+```sh
+blood check --all-errors
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+```
+
+For fast inner-loop iteration while editing, use `blood test --dev`. Run the full command list above before opening your PR.
+
+## Constraints to Respect
+
+- **Package target:** `.` (`capsula`)
+- **Capabilities & safety:** Isolated C11 shim under ffi.linux; zero std.Unsafe in Blood code; injectable capsula.Fake backend for unprivileged tests
+- **Keep diffs minimal:** one issue per PR, zero unrelated refactors, zero secrets/personal emails.
+- **No fabricated claims:** state clearly in your PR description which exact commands you ran (and whether optional hardware/Android/root/WASM checks were executed).
+
+## Where to Start
+
+- Open issues: <https://github.com/tedin7/capsula/issues>
+- Roadmap: [`docs/ROADMAP.md`](docs/ROADMAP.md)
+- Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- Machine-readable overview: [`llms.txt`](llms.txt)
+- Discussions: <https://github.com/tedin7/capsula/discussions>
